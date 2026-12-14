@@ -216,13 +216,91 @@ class GeminiInteractionsClient:
         )
 
 
+class MockModelClient:
+    """Scripted mock model client that replays the 3-tool flow without an API key."""
+
+    def __init__(self) -> None:
+        self._turn = 0
+        self._fields: dict[str, Any] = {}
+
+    @staticmethod
+    def _parse_first_result(turn_input: Any) -> dict[str, Any]:
+        if isinstance(turn_input, list) and turn_input:
+            result_blocks = turn_input[0].get("result") or []
+            if result_blocks:
+                return json.loads(result_blocks[0].get("text", "{}"))
+        return {}
+
+    def create_turn(
+        self,
+        turn_input: Any,
+        previous_interaction_id: str | None = None,
+    ) -> ModelTurnResponse:
+        self._turn += 1
+
+        if self._turn == 1:
+            text = str(turn_input)
+            marker = "\n\n"
+            doc_text = text.split(marker, 1)[1] if marker in text else text
+            return ModelTurnResponse(
+                interaction_id="mock_turn_1",
+                tool_calls=[
+                    ModelToolCall(
+                        id="mock_call_1",
+                        name="extract_fields",
+                        arguments={"text": doc_text},
+                    )
+                ],
+            )
+
+        payload = self._parse_first_result(turn_input)
+
+        if self._turn == 2:
+            self._fields = payload
+            return ModelTurnResponse(
+                interaction_id="mock_turn_2",
+                tool_calls=[
+                    ModelToolCall(
+                        id="mock_call_2",
+                        name="check_policy",
+                        arguments={"fields": self._fields},
+                    )
+                ],
+            )
+
+        if self._turn == 3:
+            issues = payload.get("issues", [])
+            return ModelTurnResponse(
+                interaction_id="mock_turn_3",
+                tool_calls=[
+                    ModelToolCall(
+                        id="mock_call_3",
+                        name="draft_summary",
+                        arguments={"fields": self._fields, "issues": issues},
+                    )
+                ],
+            )
+
+        summary = payload.get("summary", "")
+        return ModelTurnResponse(
+            interaction_id=f"mock_turn_{self._turn}",
+            tool_calls=[],
+            output_text=summary,
+        )
+
+
+def _is_truthy_env(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"1", "true", "yes", "on"}
+
+
 def build_live_client(model: str | None = None) -> GeminiInteractionsClient:
     """Load GEMINI_API_KEY from .env/environment and return a Gemini client."""
     load_dotenv()
     api_key = os.getenv("GEMINI_API_KEY", "").strip()
     if not api_key or api_key == "your_gemini_api_key_here":
         raise RuntimeError(
-            "GEMINI_API_KEY is missing. Copy .env.example to .env and add your Gemini API key."
+            "GEMINI_API_KEY is missing. Copy .env.example to .env and add your Gemini API key, "
+            "or run with --mock (or DOCFLOW_MOCK_LLM=true)."
         )
     chosen_model = model or os.getenv("GEMINI_MODEL", DEFAULT_MODEL)
     return GeminiInteractionsClient(api_key=api_key, model=chosen_model)
@@ -412,6 +490,11 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     source_group.add_argument("file", nargs="?", help="Path to a document text file.")
     source_group.add_argument("--text", help="Inline document text to review.")
     parser.add_argument(
+        "--mock",
+        action="store_true",
+        help="Use scripted mock LLM mode instead of calling Gemini (no API key needed).",
+    )
+    parser.add_argument(
         "--max-steps",
         type=int,
         default=DEFAULT_MAX_STEPS,
@@ -427,6 +510,7 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 def main(argv: list[str] | None = None) -> int:
     """CLI entrypoint for running docflow-agent."""
+    load_dotenv()
     args = _parse_args(argv)
 
     if args.text is not None:
@@ -438,11 +522,16 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         document_text = doc_path.read_text(encoding="utf-8")
 
-    try:
-        client = build_live_client()
-    except RuntimeError as exc:
-        print(f"Configuration error: {exc}", file=sys.stderr)
-        return 1
+    use_mock = args.mock or _is_truthy_env("DOCFLOW_MOCK_LLM")
+    if use_mock:
+        print("[MOCK MODE] Running with scripted tool-call sequence (no API calls).")
+        client: ModelClient = MockModelClient()
+    else:
+        try:
+            client = build_live_client()
+        except RuntimeError as exc:
+            print(f"Configuration error: {exc}", file=sys.stderr)
+            return 1
 
     result = run_agent(
         document_text=document_text,

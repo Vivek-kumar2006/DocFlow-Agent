@@ -1,0 +1,10 @@
+Consulting Services Agreement Summary
+Client: Vertex Health Systems
+Vendor: CloudScale Advisory Inc.
+Amount: $24,500 USD
+Start Date: 2026-05-01
+End Date: 2026-10-31
+
+Scope:
+- Security architecture review and migration readiness workshops.
+- Billed in two milestones upon signed acceptance.

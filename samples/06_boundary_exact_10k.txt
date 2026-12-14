@@ -1,0 +1,7 @@
+Design Sprint Contract Summary
+Agreement between Oakwood Studio and Pixel Forge.
+Total Fee: €10,000
+Term: May 1, 2026 to May 31, 2026
+
+Notes:
+- Exactly at the 10,000 approval threshold (should not trigger approval prompt).
