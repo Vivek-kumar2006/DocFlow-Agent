@@ -1,346 +1,171 @@
-# 🎯 Opportunity Tracker & Reminder Service
+# docflow-agent
 
-A production-ready REST API service for tracking career opportunities (internships, hackathons, jobs, scholarships) with automated deadline reminder scheduling, BullMQ background worker processing, and rich email notifications via Nodemailer.
+> **Early prototype (v0.1, started December 2026).**
+> **Implemented:** CLI agent loop (`agent.py`) using the `google-genai` Interactions API (`gemini-4-hydrogen`), deterministic document tools (`extract_fields`, `check_policy`, `draft_summary`) with Pydantic schemas, guardrails (`MAX_STEPS=8`, up to 2 validation retries per step, `approve`/`reject` pause for amounts over 10,000), JSONL tracing (`runs/trace.jsonl`) with secret redaction, 7 sample documents, scripted `--mock` mode, and `pytest` unit/integration tests (31 passing). Live Gemini API mode is implemented in code, but not yet verified end-to-end (no API key has been run against it yet).
+> **Planned:** Redis state, FastAPI service, MCP server, and an evaluation set.
 
----
-
-## 📑 Table of Contents
-
-- [Overview](#-overview)
-- [Key Features](#-key-features)
-- [Architecture & Workflow](#-architecture--workflow)
-- [Tech Stack](#-tech-stack)
-- [Project Directory Structure](#-project-directory-structure)
-- [Prerequisites](#-prerequisites)
-- [Installation & Setup](#-installation--setup)
-- [Environment Variables](#-environment-variables)
-- [Running the Application](#-running-the-application)
-- [API Reference](#-api-reference)
-  - [Authentication](#authentication-apiv1)
-  - [Opportunities](#opportunities-apiv1opportunities)
-  - [Notifications & Email Testing](#notifications--email-apiv1)
-- [Mail & Reminder Notification System](#-mail--reminder-notification-system)
-- [Testing Email Delivery](#-testing-email-delivery)
-- [License](#-license)
+A small learning prototype that reads a short business document (such as a campaign brief or contract summary), extracts key fields with deterministic Python tools, checks simple policy rules, pauses for human confirmation before high-value summaries, and logs every step to a JSONL trace. Built directly with the official Gemini Python SDK—no agent frameworks.
 
 ---
 
-## 🌟 Overview
+## Problem
 
-The **Opportunity Tracker & Reminder Service** helps students and professionals stay ahead of critical deadlines. When an opportunity is logged, the service automatically calculates and queues a reminder job set to trigger **5 days before the deadline**. A dedicated background worker executes the job, verifies the opportunity's status, persists an audit trail of the notification in the PostgreSQL database, and delivers a responsive, branded email alert to the applicant.
-
----
-
-## ✨ Key Features
-
-- **🔐 Robust Authentication & Authorization**
-  - JWT access and refresh token pattern with HttpOnly cookies.
-  - Refresh token persistence and revocation tracking in PostgreSQL.
-  - Token blacklisting in Redis upon logout.
-  - Role-Based Access Control (`ADMIN`, `USER`).
-
-- **📌 Opportunity Management**
-  - Track categories: `INTERNSHIP`, `HACKATHON`, `JOB`, and `SCHOLARSHIP`.
-  - Filter by domain/field (`BACKEND`, `FRONTEND`, `APPLIED_AI`, `FULL_STACK`, `DATA_SCIENCE`).
-  - Upcoming dashboard with Redis caching for ultra-fast response times.
-
-- **⏰ Automated Reminder Scheduling (BullMQ + Redis)**
-  - Automated 5-day pre-deadline reminder calculation.
-  - Immediate alert trigger if the deadline is already within 5 days.
-  - Automatic reminder rescheduling when deadlines are updated.
-  - Automatic reminder cancellation when opportunities are marked as `APPLIED`, `SELECTED`, or `REJECTED`.
-
-- **📧 High-Deliverability Mail Service (Nodemailer)**
-  - Responsive, branded HTML email templates with plain text fallbacks and action buttons.
-  - Multi-event support (`DEADLINE_REMINDER`, `WELCOME`, `OPPORTUNITY_CREATED`, `TEST`).
-  - Development mode support with Ethereal test accounts and preview URL generation.
-  - Configurable SMTP transports (Gmail, Resend, SendGrid, Mailgun, Amazon SES).
-
-- **📊 Notification Audit & Retry System**
-  - Every notification is recorded in the `Notification` table with status progression (`PENDING` ➔ `SENT` / `FAILED`).
-  - Exponential backoff retry for failed jobs.
-  - Endpoint to query notification history and manually retry failed notifications.
+Reviewing short business documents often requires extracting a few structured fields (parties, monetary amount, currency, start/end dates), checking whether anything is missing or violates basic rules (such as an amount over 10,000 or reversed dates), and drafting a concise approval summary. Giving an LLM free-form control without validation or approval pauses makes it easy to silently accept bad arguments or skip human sign-off on high-value items. `docflow-agent` demonstrates a minimal tool-calling loop with strict Pydantic validation, explicit step limits, a human-in-the-loop gate, and step-by-step tracing.
 
 ---
 
-## 🏗️ Architecture & Workflow
+## How It Works
 
-```mermaid
-flowchart TD
-    User(["User / Client"]) -->|"POST /api/v1/opportunities"| API["Express API Server"]
-    API -->|"Save Opportunity"| DB[("PostgreSQL Database")]
-    API -->|"scheduleReminder()"| Queue["BullMQ reminders Queue"]
-    Queue -->|"Delayed Job"| Redis[("Redis Store")]
-
-    subgraph Background["Background Processing"]
-        Redis -->|"Job Ready (5 Days Before Deadline)"| Worker["Reminder Worker"]
-        Worker -->|"1. Validate User and Opportunity"| DB
-        Worker -->|"2. Create Notification (PENDING)"| DB
-        Worker -->|"3. sendEmail()"| SMTP["Nodemailer / SMTP Server"]
-        SMTP -->|"Deliver Message"| Inbox(["Recipient Email Inbox"])
-        Worker -->|"4. Update Notification (SENT)"| DB
-    end
-
-    User -->|"PATCH /api/v1/:id/status (APPLIED)"| API
-    API -->|"cancelReminder()"| Queue
-    Queue -->|"Remove Job"| Redis
+```text
+  [Business Document (.txt or --text)]
+                   |
+                   v
+      +-------------------------+
+      |   Gemini / Mock LLM     | <--- returns tool call or final text
+      |  (MAX_STEPS = 8 turns)  |
+      +------------+------------+
+                   |
+         tool call | (or no tool call -> finish)
+                   v
+      +-------------------------+
+      |  Pydantic Validation    | -- invalid (up to 2 retries/step) --> return error to LLM
+      |  (guardrails.py)        |
+      +------------+------------+
+                   | valid
+                   v
+      +-------------------------+
+      | Risk Check (amount>10k) | -- yes --> [Prompt: approve / reject]
+      | before draft_summary    |                  |           |
+      +------------+------------+             approve       reject --> [Stop & report]
+                   |                               |
+                   v <-----------------------------+
+      +-------------------------+
+      | Deterministic Tool      | --> append JSON line to runs/trace.jsonl
+      | (tools.py)              | --> send function_result back to LLM
+      +-------------------------+
 ```
 
----
-
-## 🛠️ Tech Stack
-
-| Category | Technology |
-| :--- | :--- |
-| **Runtime & Language** | [Node.js](https://nodejs.org/) (ES Modules) & [TypeScript](https://www.typescriptlang.org/) |
-| **Web Framework** | [Express 5](https://expressjs.com/) |
-| **Database & ORM** | [PostgreSQL](https://www.postgresql.org/) with [Prisma ORM 7](https://www.prisma.io/) (`@prisma/adapter-pg`) |
-| **Queue & Worker** | [BullMQ](https://docs.bullmq.io/) backed by [Redis](https://redis.io/) (`ioredis`) |
-| **Email Transport** | [Nodemailer](https://nodemailer.com/) |
-| **Validation** | [Zod](https://zod.dev/) |
-| **Security** | [jsonwebtoken](https://github.com/auth0/node-jsonwebtoken), [bcrypt](https://github.com/kelektiv/node.bcrypt.js), `cookie-parser`, `cors` |
-| **Development** | [tsx](https://github.com/privatenumber/tsx), [nodemon](https://nodemon.io/) |
+1. **Tools ([`tools.py`](tools.py))**: Plain deterministic Python functions with Pydantic input/output models (`extract_fields`, `check_policy`, `draft_summary`). No LLM calls happen inside tools.
+2. **Guardrails ([`guardrails.py`](guardrails.py))**: Enforces `DEFAULT_MAX_STEPS = 8`, validates tool arguments before execution (allowing up to `2` retries per step on validation errors), and prompts for `approve` or `reject` before `draft_summary` when `amount > 10,000`.
+3. **Trace ([`trace.py`](trace.py))**: Appends one JSON line per step to `runs/trace.jsonl` (step number, tool name, redacted arguments, validation result, approval decision, latency in ms, and token usage when reported by Gemini).
+4. **Agent Loop ([`agent.py`](agent.py))**: Orchestrates turns via `google-genai`'s Interactions API (`gemini-4-hydrogen`) or `MockModelClient` (`--mock` / `DOCFLOW_MOCK_LLM=true`).
 
 ---
 
-## 📁 Project Directory Structure
+## Setup
 
-```
-.
-├── prisma/
-│   └── schema.prisma                 # Database models (User, Opportunity, Notification, RefreshTokens)
-├── src/
-│   ├── app.ts                        # Express server entry point & middleware setup
-│   ├── lib/
-│   │   ├── prisma.ts                 # Prisma Client singleton with PostgreSQL adapter
-│   │   └── redis.ts                  # Redis connection client & options for BullMQ
-│   ├── middlewares/
-│   │   ├── asyncHandler.ts           # Async exception wrapper for routes
-│   │   ├── auth.middleware.ts        # JWT verification and blacklist checker
-│   │   ├── rbac.middleware.ts        # Role-based authorization
-│   │   └── validate.middleware.ts    # Zod schema validation
-│   ├── modules/
-│   │   ├── auth/                     # Authentication (login, register, refresh, logout)
-│   │   ├── opportunity/              # Opportunity CRUD, dashboard & reminder scheduling
-│   │   ├── notification/             # Notification history & email testing endpoints
-│   │   ├── queues/                   # BullMQ queue definitions
-│   │   ├── user/                     # User profile routes & services
-│   │   └── worker/                   # Email service & BullMQ background worker
-│   │       ├── email.service.ts      # Nodemailer templates & dispatch logic
-│   │       └── reminder.worker.ts    # BullMQ job worker & DB audit logger
-│   └── utils/
-│       ├── ApiError.ts               # Custom error abstraction
-│       └── jwt.ts                    # JWT token generation and verification
-├── .env                              # Environment configuration
-├── .env.example                      # Template environment variables
-├── package.json                      # Dependencies and scripts
-├── test-email.ts                     # Standalone CLI test script for email integration
-└── tsconfig.json                     # TypeScript compiler configuration
+Requires **Python 3.11+**.
+
+**Windows (PowerShell):**
+
+```powershell
+python -m venv .venv
+.venv\Scripts\Activate.ps1
+pip install -r requirements.txt
+Copy-Item .env.example .env
+# Edit .env and set GEMINI_API_KEY=...
 ```
 
----
+**macOS / Linux (bash/zsh):**
 
-## 📦 Prerequisites
-
-Ensure you have the following installed locally:
-
-- **Node.js** >= 18.x
-- **PostgreSQL** >= 14
-- **Redis** >= 6.x
-
----
-
-## ⚙️ Environment Variables
-
-Create a `.env` file in the project root with the following configuration (or copy from `.env.example`):
-
-```env
-# Application Port
-PORT=5000
-NODE_ENV=development
-
-# PostgreSQL Database Connection
-DATABASE_URL="postgresql://postgres:password@localhost:5432/Opportunity_Tracker"
-
-# JWT Secrets
-ACCESS_TOKEN_SECRET="your-super-secret-access-token-key"
-REFRESH_TOKEN_SECRET="your-super-secret-refresh-token-key"
-
-# Redis Connection URL
-REDIS_URL="redis://localhost:6379"
-
-# SMTP Mail Server Configuration
-EMAIL_HOST="smtp.ethereal.email"
-EMAIL_PORT=587
-EMAIL_SECURE=false
-EMAIL_USER="your-user@ethereal.email"
-EMAIL_PASSWORD="your-ethereal-password"
-EMAIL_FROM="Opportunity Tracker <your-user@ethereal.email>"
-EMAIL_FROM_NAME="Opportunity Tracker"
-```
-
-> **Tip for Testing with Ethereal:**  
-> If you don't have an SMTP account, you can create a free disposable inbox in 5 seconds at [https://ethereal.email/create](https://ethereal.email/create).  
-> If `EMAIL_USER` or `EMAIL_PASSWORD` are left blank in development, `email.service.ts` will automatically generate a temporary Ethereal account on boot!
-
----
-
-## 🚀 Installation & Setup
-
-1. **Clone the repository and install dependencies:**
-   ```bash
-   npm install
-   ```
-
-2. **Set up the Database Schema with Prisma:**
-   ```bash
-   # Generate Prisma client
-   npx prisma generate
-
-   # Push schema to PostgreSQL database
-   npx prisma db push
-   ```
-
-3. **Verify Redis & PostgreSQL are running:**
-   ```bash
-   # Test Redis connectivity
-   redis-cli ping
-   # Expected output: PONG
-   ```
-
----
-
-## 🏃 Running the Application
-
-### 1. Start the API Server (Development Mode)
 ```bash
-npm run dev
-```
-> The API server boots up on `http://localhost:5000` and automatically starts the reminder worker in-process.
-
-### 2. Run the Worker as an Independent Process (Optional / Production)
-In production, you can scale the background worker independently from the HTTP API server:
-```bash
-npm run worker
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env
+# Edit .env and set GEMINI_API_KEY=...
 ```
 
-### 3. Run the Email Integration Test CLI
+Run the test suite (runs offline using deterministic tools and mock mode):
+
 ```bash
-npm run test:email
+pytest -v
 ```
-> Verifies the SMTP connection and sends test & deadline reminder emails to your configured inbox.
+
+Run the agent in **mock mode** (no API key required):
+
+```bash
+python agent.py samples/01_normal_campaign.txt --mock
+```
+
+Run the agent with **Gemini** (requires `GEMINI_API_KEY` in `.env`):
+
+```bash
+python agent.py samples/01_normal_campaign.txt
+```
 
 ---
 
-## 📡 API Reference
+## Example Run
 
-Interactive Swagger / OpenAPI documentation is available when the server is running:
-- **Swagger UI:** `http://localhost:5000/api-docs`
-- **OpenAPI JSON:** `http://localhost:5000/api-docs.json`
+Real output captured from running `agent.py` in `--mock` mode (live Gemini API output has not been captured yet because no API key has been configured):
 
-### Authentication & User (`/api/v1`)
+### 1. Normal document (`samples/01_normal_campaign.txt`)
 
-| Method | Endpoint | Description | Auth Required |
-| :--- | :--- | :--- | :---: |
-| `POST` | `/auth/register` | Register a new user (sends welcome email) | No |
-| `POST` | `/auth/login` | Authenticate user & issue tokens | No |
-| `POST` | `/refresh` | Issue new access token using refresh token | Yes |
-| `POST` | `/logout` | Invalidate refresh token & blacklist access token | Yes |
-| `POST` | `/user/getMyProfile` | Fetch current authenticated user profile | Yes |
+```text
+> .venv\Scripts\python.exe agent.py samples/01_normal_campaign.txt --mock
+[MOCK MODE] Running with scripted tool-call sequence (no API calls).
 
-### Opportunities (`/api/v1/opportunities` & `/api/v1`)
+[completed] (run_id=78028e1e, steps=4)
+Approval Summary
+----------------
+Status: CLEAR - No policy issues found.
+Parties: Acme Corp, Bright Media LLC
+Amount: 6,500.00 USD
+Term: 2026-04-01 to 2026-06-30
+Issues:
+- None
 
-| Method | Endpoint | Description | Auth Required |
-| :--- | :--- | :--- | :---: |
-| `POST` | `/opportunities` | Create opportunity & schedule reminder | Yes |
-| `PATCH` | `/opportunities/:id` | Update opportunity & reschedule reminder | Yes |
-| `PATCH` | `/opportunities/:id/status` | Update status (cancels reminder if applied) | Yes |
-| `GET` | `/dashboard` | View upcoming opportunities & counts (cached) | Yes |
+Trace written to: runs\trace.jsonl
+```
 
-#### Opportunity Creation Payload Example (`POST /api/v1/opportunities`)
+### 2. High-value document requiring human approval (`samples/02_high_value_contract.txt`)
+
+```text
+> "approve" | .venv\Scripts\python.exe agent.py samples/02_high_value_contract.txt --mock
+[MOCK MODE] Running with scripted tool-call sequence (no API calls).
+
+[GUARDRAIL] Human approval required: Document amount (24,500.00 USD) exceeds 10,000.
+Type 'approve' to continue or 'reject' to stop: 
+[completed] (run_id=bc3f711e, steps=4)
+Approval Summary
+----------------
+Status: APPROVAL REQUIRED
+Parties: Vertex Health Systems, CloudScale Advisory Inc
+Amount: 24,500.00 USD
+Term: 2026-05-01 to 2026-10-31
+Issues:
+- Amount (24,500.00 USD) exceeds 10,000 and requires human approval.
+
+Trace written to: runs\trace.jsonl
+```
+
+Sample lines written to `runs/trace.jsonl` during the second run (`token_usage` is `null` in mock mode and populated when reported by the Gemini API):
+
 ```json
-{
-  "title": "Full Stack Engineering Internship",
-  "type": "INTERNSHIP",
-  "field": "FULL_STACK",
-  "source": "USER",
-  "verificationStatus": "APPROVED",
-  "reviewedAt": "2026-11-11T00:00:00.000Z",
-  "sourceLink": "https://careers.google.com",
-  "eligiblity_Notes": "Graduating 2027, proficiency in Node.js and React",
-  "deadline": "2026-11-25T18:00:00.000Z"
-}
+{"timestamp":"2026-12-14T05:43:20.986305+00:00","run_id":"bc3f711e","step":2,"tool_name":"check_policy","arguments":{"fields":{"parties":["Vertex Health Systems","CloudScale Advisory Inc"],"amount":24500.0,"currency":"USD","start_date":"2026-05-01","end_date":"2026-10-31"}},"validation_result":"valid","validation_error":null,"approval_result":null,"latency_ms":0.12,"token_usage":null}
+{"timestamp":"2026-12-14T05:43:20.987897+00:00","run_id":"bc3f711e","step":3,"tool_name":"draft_summary","arguments":{"fields":{"parties":["Vertex Health Systems","CloudScale Advisory Inc"],"amount":24500.0,"currency":"USD","start_date":"2026-05-01","end_date":"2026-10-31"},"issues":["Amount (24,500.00 USD) exceeds 10,000 and requires human approval."]},"validation_result":"valid","validation_error":null,"approval_result":"approved","latency_ms":0.11,"token_usage":null}
 ```
-
-### Notifications & Email (`/api/v1`)
-
-| Method | Endpoint | Description | Auth Required |
-| :--- | :--- | :--- | :---: |
-| `GET` | `/email/verify` | Health check for SMTP server connection | No |
-| `POST` | `/email/test` | Dispatch an immediate test email | Yes |
-| `GET` | `/notifications` | Get paginated list of user's notifications | Yes |
-| `POST` | `/notifications/:id/retry` | Manually retry sending a failed notification | Yes |
 
 ---
 
-## 📨 Mail & Reminder Notification System
+## Limitations
 
-### 1. 5-Day Reminder Calculation
-When an opportunity is created or updated, `scheduleReminder()` in `src/modules/opportunity/reminder.services.ts` calculates:
-- $\text{reminderTime} = \text{deadline} - 5\text{ days}$
-- $\text{delay} = \max(0, \text{reminderTime} - \text{now})$
+This is an early learning prototype with several known limitations:
 
-- **If $\text{deadline} \le \text{now}$**: Deadline has already elapsed; no reminder is scheduled.
-- **If $\text{now} < \text{deadline} < \text{reminderTime}$**: The deadline is within 5 days from now; `delay` is set to `0` and an immediate reminder is queued.
-- **If $\text{reminderTime} > \text{now}$**: BullMQ delays the job execution until exactly 5 days before the deadline.
-
-### 2. Status Cancellation Guard
-If a user applies for an opportunity or changes its status to `APPLIED`, `SELECTED`, or `REJECTED`, `cancelReminder(jobId)` is automatically called to prevent sending unnecessary reminders.
-
-### 3. Worker Safety Checks
-When the reminder worker picks up a job:
-1. It verifies the user exists and has a valid email address.
-2. It verifies the opportunity still exists in the database.
-3. It checks `opportunity.status === 'NOT_APPLIED'`. If the user already applied, the job is safely skipped without sending an email.
-4. It logs the notification as `PENDING`, sends the email, and marks it `SENT`. If sending fails, it logs `lastError` and sets the status to `QUEUED` or `FAILED` for retry.
+- **Live Gemini mode not yet verified end-to-end**: `GeminiInteractionsClient` is implemented against `google-genai` (`3.9.0`) and `gemini-4-hydrogen`, but has not yet been executed against a live `GEMINI_API_KEY`.
+- **Brittle regex extraction (`extract_fields`)**: Extraction relies on labels (`Parties:`, `Budget:`, `Start Date:`, `End Date:`) or simple `between X and Y` clauses. Unstructured prose without labels often yields empty `parties` or `null` fields.
+- **Single-amount assumption**: `_extract_amount_and_currency` picks the first matching currency/amount in the text. Documents with multiple line items, discounts, or milestone amounts can be misread as only the first value.
+- **No currency conversion**: `check_policy` checks `amount > 10,000` on the raw number regardless of currency (for example, `10,000 INR` and `10,000 USD` are treated identically).
+- **Strict date parsing**: Numeric slash dates like `03/04/2026` and vague ranges like `Q3 2026` intentionally parse as `null` rather than guessing `MM/DD` vs `DD/MM`, which causes `check_policy` to flag them as missing/ambiguous.
+- **Trailing punctuation on party names**: Cleaning splits strips trailing periods (for example, `CloudScale Advisory Inc.` becomes `CloudScale Advisory Inc`).
+- **Local CLI only**: No persistence across runs, no API retry/backoff for transient network errors, and interactive approval assumes terminal `stdin`.
 
 ---
 
-## 🧪 Testing Email Delivery
+## Roadmap
 
-You can quickly verify that your mail transport is configured properly using the included CLI utility:
-
-```bash
-npm run test:email
-```
-
-**Sample Output:**
-```
---- Testing Mail Sending Integration ---
-Host: smtp.ethereal.email
-Port: 587
-User: pinkie.legros@ethereal.email
-From: Opportunity Tracker <pinkie.legros@ethereal.email>
-
-1. Verifying SMTP connection...
-SMTP Status: { success: true, message: 'SMTP server is ready to deliver messages' }
-
-2. Sending Test Email to: pinkie.legros@ethereal.email
-📧 [Email Preview URL]: https://ethereal.email/message/WaQKMgKddxQDoou...
-Test Email Result: { success: true, messageId: '<d01...>' }
-
-3. Sending Deadline Reminder Email to: pinkie.legros@ethereal.email
-📧 [Email Preview URL]: https://ethereal.email/message/WaQKMgKddxQDoov...
-Reminder Email Result: { success: true, messageId: '<d02...>' }
-
---- All Email Tests Completed Successfully! ---
-```
-
-Clicking the generated **Preview URL** allows you to view the rendered HTML email directly in your browser.
-
----
-
-## 📄 License
-
-This project is licensed under the Apache 2.0 License. See the [LICENSE](LICENSE) file for details.
-
+- **Redis state**: Persist intermediate run state and paused approval requests so runs can resume asynchronously.
+- **FastAPI**: Expose document review and approval endpoints over HTTP instead of CLI-only stdin prompts.
+- **MCP server**: Package `extract_fields`, `check_policy`, and `draft_summary` behind a Model Context Protocol server.
+- **Evaluation set**: Add a labeled benchmark suite measuring extraction accuracy, policy recall, and live LLM tool-call reliability.
